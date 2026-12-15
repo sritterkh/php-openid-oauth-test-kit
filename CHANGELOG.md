@@ -8,6 +8,8 @@ All notable changes to `sritterkh/oauth-test-kit` are documented in this file. T
 
 ### Added
 
+- `FakeOpenIdProvider`: end session endpoint (`endSession()`), logout tokens (`logoutToken()`), dynamic registration,
+  `session_state`, check session iframe metadata.
 - `FakeOpenIdProvider`: client credentials, device authorization (`approveDevice()`, `denyDevice()`, `slow_down`),
   token exchange, JWT bearer grant and authorization details.
 - `TestEnvironment`, `MockHttpClient`, `RoutingHttpClient`, `ArrayCache`, `FrozenClock` and `TokenFactory`.

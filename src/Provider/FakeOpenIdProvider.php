@@ -18,6 +18,7 @@ use Sritterkh\Jose\WebToken\WebTokenJwsVerifier;
 use Sritterkh\OAuthTestKit\Clock\FrozenClock;
 use Sritterkh\OAuthTestKit\Http\RoutingHttpClient;
 use Sritterkh\OAuthTestKit\Token\TokenFactory;
+use stdClass;
 
 /**
  * An in-process OpenID Provider for end-to-end tests, used as PSR-18 HTTP client of the relying party.
@@ -65,6 +66,14 @@ final class FakeOpenIdProvider implements ClientInterface
 
     /** @var list<array<string, mixed>> token exchange requests received, with all audiences and resources */
     public array $tokenExchanges = [];
+
+    /** @var array<string, list<string>> post-logout redirect URIs per client */
+    private array $postLogoutRedirectUris = [];
+
+    /** @var list<array<string, string>> RP-initiated logout requests received */
+    public array $endSessionRequests = [];
+
+    private ?string $registrationToken = null;
 
     private bool $requirePushedAuthorizationRequests = false;
 
@@ -155,6 +164,13 @@ final class FakeOpenIdProvider implements ClientInterface
             'require_pushed_authorization_requests' => $this->requirePushedAuthorizationRequests,
             'introspection_endpoint' => $this->issuer . '/introspect',
             'device_authorization_endpoint' => $this->issuer . '/device',
+            'end_session_endpoint' => $this->issuer . '/logout',
+            'registration_endpoint' => $this->issuer . '/register',
+            'check_session_iframe' => $this->issuer . '/check-session',
+            'frontchannel_logout_supported' => true,
+            'frontchannel_logout_session_supported' => true,
+            'backchannel_logout_supported' => true,
+            'backchannel_logout_session_supported' => true,
             'authorization_details_types_supported' => ['payment_initiation', 'account_information'],
             'response_types_supported' => ['code'],
             'response_modes_supported' => ['query', 'form_post'],
@@ -213,7 +229,7 @@ final class FakeOpenIdProvider implements ClientInterface
             'authorization_details' => $parameters['authorization_details'] ?? null,
         ];
 
-        return $this->callback($redirectUri, ['code' => $code, 'state' => $parameters['state'] ?? '', 'iss' => $this->issuer]);
+        return $this->callback($redirectUri, ['code' => $code, 'state' => $parameters['state'] ?? '', 'iss' => $this->issuer, 'session_state' => hash('sha256', $clientId . 'sid-' . $subject) . '.salt']);
     }
 
     /**
@@ -258,6 +274,7 @@ final class FakeOpenIdProvider implements ClientInterface
             'POST ' . $this->issuer . '/token' => $this->token($request),
             'POST ' . $this->issuer . '/par' => $this->pushAuthorizationRequest($request),
             'POST ' . $this->issuer . '/device' => $this->deviceAuthorization($request),
+            'POST ' . $this->issuer . '/register' => $this->register($request),
             'GET ' . $this->issuer . '/userinfo' => $this->userInfo($request),
             'POST ' . $this->issuer . '/revoke' => $this->revoke($request),
             'POST ' . $this->issuer . '/introspect' => $this->introspect($request),
@@ -380,6 +397,112 @@ final class FakeOpenIdProvider implements ClientInterface
     }
 
     /**
+     * Allows a post-logout redirect URI for a client (RP-initiated logout).
+     */
+    public function allowPostLogoutRedirect(string $clientId, string $uri): self
+    {
+        $this->postLogoutRedirectUris[$clientId][] = $uri;
+
+        return $this;
+    }
+
+    /**
+     * Requires this initial access token for dynamic client registration.
+     */
+    public function requireRegistrationToken(string $token): self
+    {
+        $this->registrationToken = $token;
+
+        return $this;
+    }
+
+    /**
+     * Plays the user agent at the end session endpoint (RP-Initiated Logout 1.0): validates the request and returns
+     * the post-logout redirect URL with the state, or null if the request has no redirect URI.
+     */
+    public function endSession(string $logoutUrl): ?string
+    {
+        $parameters = self::query($logoutUrl);
+        $this->endSessionRequests[] = $parameters;
+        $clientId = $parameters['client_id'] ?? '';
+        if (!isset($this->clients[$clientId])) {
+            throw new LogicException('Unknown client.');
+        }
+        if (isset($parameters['id_token_hint'])) {
+            $claims = new WebTokenJwsVerifier()->verify($parameters['id_token_hint'], $this->tokens->publicKeys(), [$this->signingAlgorithm])->claims();
+            if (($claims['aud'] ?? null) !== $clientId) {
+                throw new LogicException('The ID token hint belongs to another client.');
+            }
+        }
+        $redirectUri = $parameters['post_logout_redirect_uri'] ?? null;
+        if ($redirectUri === null) {
+            return null;
+        }
+        if (!\in_array($redirectUri, $this->postLogoutRedirectUris[$clientId] ?? [], true)) {
+            throw new LogicException(\sprintf('The post-logout redirect URI "%s" is not registered.', $redirectUri));
+        }
+
+        return isset($parameters['state']) ? $this->callback($redirectUri, ['state' => $parameters['state']]) : $redirectUri;
+    }
+
+    /**
+     * A logout token as the provider would post it to a backchannel_logout_uri (Back-Channel Logout 1.0).
+     *
+     * @param array<string, mixed>|null $overrides claims to replace (null values remove claims)
+     */
+    public function logoutToken(string $clientId, ?string $subject, ?string $sessionId = null, ?array $overrides = null): string
+    {
+        $now = $this->clock->now()->getTimestamp();
+        $claims = array_filter(($overrides ?? []) + [
+            'iss' => $this->issuer,
+            'aud' => $clientId,
+            'iat' => $now,
+            'exp' => $now + 120,
+            'jti' => $this->id('lt'),
+            'events' => ['http://schemas.openid.net/event/backchannel-logout' => new stdClass()],
+            'sub' => $subject,
+            'sid' => $sessionId,
+        ], static fn(mixed $value): bool => $value !== null);
+
+        return $this->tokens->sign($claims, $this->signingAlgorithm, ['typ' => 'logout+jwt']);
+    }
+
+    /**
+     * RFC 7591 / OpenID Connect Dynamic Client Registration 1.0.
+     */
+    private function register(RequestInterface $request): ResponseInterface
+    {
+        if ($this->registrationToken !== null && $request->getHeaderLine('Authorization') !== 'Bearer ' . $this->registrationToken) {
+            return RoutingHttpClient::response(401, ['error' => 'invalid_token']);
+        }
+        $metadata = json_decode((string) $request->getBody(), true);
+        $redirectUris = \is_array($metadata) ? ($metadata['redirect_uris'] ?? null) : null;
+        if (!\is_array($metadata) || !\is_array($redirectUris) || $redirectUris === [] || array_filter($redirectUris, is_string(...)) !== $redirectUris) {
+            return self::error(400, 'invalid_redirect_uri');
+        }
+
+        $clientId = $this->id('client');
+        $method = \is_string($metadata['token_endpoint_auth_method'] ?? null) ? $metadata['token_endpoint_auth_method'] : 'client_secret_basic';
+        $secret = \in_array($method, ['client_secret_basic', 'client_secret_post', 'client_secret_jwt'], true) ? bin2hex(random_bytes(24)) : null;
+        $jwks = $metadata['jwks'] ?? null;
+        $keys = \is_array($jwks) ? JwkSet::fromArray(array_filter($jwks, is_string(...), \ARRAY_FILTER_USE_KEY)) : null;
+        $this->registerClient($clientId, $secret, array_values($redirectUris), $keys);
+        foreach (\is_array($metadata['post_logout_redirect_uris'] ?? null) ? $metadata['post_logout_redirect_uris'] : [] as $uri) {
+            if (\is_string($uri)) {
+                $this->allowPostLogoutRedirect($clientId, $uri);
+            }
+        }
+
+        return RoutingHttpClient::response(201, array_filter([
+            'client_id' => $clientId,
+            'client_secret' => $secret,
+            'client_secret_expires_at' => $secret === null ? null : 0,
+            'client_id_issued_at' => $this->clock->now()->getTimestamp(),
+            'token_endpoint_auth_method' => $method,
+        ], static fn(mixed $value): bool => $value !== null) + $metadata, ['Cache-Control' => 'no-store']);
+    }
+
+    /**
      * Plays the user entering the user code on another device and approving (RFC 8628, section 3.3).
      */
     public function approveDevice(string $userCode, ?string $subject = null): self
@@ -489,8 +612,8 @@ final class FakeOpenIdProvider implements ClientInterface
      */
     private function clientCredentials(string $clientId, array $parameters): ResponseInterface
     {
-        $client = $this->clients[$clientId];
-        if ($client['secret'] === null && $client['keys'] === null) {
+        $client = $this->clients[$clientId] ?? null;
+        if ($client === null || ($client['secret'] === null && $client['keys'] === null)) {
             return self::error(400, 'unauthorized_client');
         }
         if (isset($parameters['authorization_details']) && !$this->knownAuthorizationDetails($parameters['authorization_details'])) {
@@ -549,7 +672,7 @@ final class FakeOpenIdProvider implements ClientInterface
      */
     private function jwtBearer(string $clientId, array $parameters): ResponseInterface
     {
-        $keys = $this->clients[$clientId]['keys'];
+        $keys = $this->clients[$clientId]['keys'] ?? null;
         $assertion = $parameters['assertion'] ?? '';
         try {
             if ($keys === null) {
