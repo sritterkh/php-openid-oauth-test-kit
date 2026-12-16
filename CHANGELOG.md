@@ -8,6 +8,8 @@ All notable changes to `sritterkh/oauth-test-kit` are documented in this file. T
 
 ### Added
 
+- `FakeOpenIdProvider`: request objects by value, by reference (`fetchRequestObjectsWith()`) and pushed, recorded in
+  `$requestObjects`; `requireSignedRequestObjects()`.
 - `FakeOpenIdProvider`: end session endpoint (`endSession()`), logout tokens (`logoutToken()`), dynamic registration,
   `session_state`, check session iframe metadata.
 - `FakeOpenIdProvider`: client credentials, device authorization (`approveDevice()`, `denyDevice()`, `slow_down`),

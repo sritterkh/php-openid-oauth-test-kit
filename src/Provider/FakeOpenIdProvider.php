@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Sritterkh\OAuthTestKit\Provider;
 
+use Closure;
 use LogicException;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestInterface;
@@ -58,7 +59,7 @@ final class FakeOpenIdProvider implements ClientInterface
     /** @var array<string, true> */
     private array $usedAssertionIds = [];
 
-    /** @var array<string, array{client_id: string, parameters: array<string, string>, expires: int}> */
+    /** @var array<string, array{client_id: string, parameters: array<string, string>, expires: int, signed: bool}> */
     private array $pushedRequests = [];
 
     /** @var array<string, array{client_id: string, user_code: string, scope: string, authorization_details: string|null, expires: int, interval: int, last_poll: int|null, status: string, sub: string|null}> */
@@ -76,6 +77,14 @@ final class FakeOpenIdProvider implements ClientInterface
     private ?string $registrationToken = null;
 
     private bool $requirePushedAuthorizationRequests = false;
+
+    private bool $requireSignedRequestObjects = false;
+
+    /** @var (Closure(string): ?string)|null fetches request objects passed by reference */
+    private ?Closure $requestObjectFetcher = null;
+
+    /** @var list<array{header: array<string, mixed>, claims: array<string, mixed>}> request objects received (RFC 9101) */
+    public array $requestObjects = [];
 
     /** @var array<string, mixed> */
     private array $metadataOverrides = [];
@@ -131,6 +140,29 @@ final class FakeOpenIdProvider implements ClientInterface
         return $this;
     }
 
+    /**
+     * Rejects authorization requests without a signed request object (RFC 9101, section 10.5).
+     */
+    public function requireSignedRequestObjects(bool $require = true): self
+    {
+        $this->requireSignedRequestObjects = $require;
+
+        return $this;
+    }
+
+    /**
+     * How the provider fetches request objects passed by reference ("request_uri" that is no PAR URN), e.g. from a
+     * {@see \Sritterkh\OAuth\Jar\CacheRequestObjectPublisher}.
+     *
+     * @param Closure(string): ?string $fetcher
+     */
+    public function fetchRequestObjectsWith(Closure $fetcher): self
+    {
+        $this->requestObjectFetcher = $fetcher;
+
+        return $this;
+    }
+
     public function signWith(SignatureAlgorithm $algorithm): self
     {
         $this->signingAlgorithm = $algorithm;
@@ -162,6 +194,10 @@ final class FakeOpenIdProvider implements ClientInterface
             'revocation_endpoint' => $this->issuer . '/revoke',
             'pushed_authorization_request_endpoint' => $this->issuer . '/par',
             'require_pushed_authorization_requests' => $this->requirePushedAuthorizationRequests,
+            'request_parameter_supported' => true,
+            'request_uri_parameter_supported' => true,
+            'require_signed_request_object' => $this->requireSignedRequestObjects,
+            'request_object_signing_alg_values_supported' => ['ES256', 'PS256', 'RS256', 'EdDSA', 'HS256'],
             'introspection_endpoint' => $this->issuer . '/introspect',
             'device_authorization_endpoint' => $this->issuer . '/device',
             'end_session_endpoint' => $this->issuer . '/logout',
@@ -197,7 +233,7 @@ final class FakeOpenIdProvider implements ClientInterface
      */
     public function authorize(string $authorizationUrl, ?string $subject = null): string
     {
-        [$parameters, $pushed] = $this->resolveRequest($authorizationUrl);
+        [$parameters, $pushed, $signed] = $this->resolveRequest($authorizationUrl);
 
         $clientId = $parameters['client_id'] ?? '';
         $client = $this->clients[$clientId] ?? throw new LogicException('Unknown client.');
@@ -207,6 +243,9 @@ final class FakeOpenIdProvider implements ClientInterface
         }
         if (!$pushed && $this->requirePushedAuthorizationRequests) {
             return $this->callback($redirectUri, ['error' => 'invalid_request', 'error_description' => 'Pushed authorization requests are required.', 'state' => $parameters['state'] ?? '', 'iss' => $this->issuer]);
+        }
+        if (!$signed && $this->requireSignedRequestObjects) {
+            return $this->callback($redirectUri, ['error' => 'invalid_request', 'error_description' => 'A signed request object is required.', 'state' => $parameters['state'] ?? '', 'iss' => $this->issuer]);
         }
         if (($parameters['response_type'] ?? null) !== 'code') {
             throw new LogicException('Only response_type=code is supported.');
@@ -243,24 +282,81 @@ final class FakeOpenIdProvider implements ClientInterface
     }
 
     /**
-     * The parameters of an authorization request, resolving (and consuming) a pushed request URI.
+     * The parameters of an authorization request, resolving (and consuming) a pushed request URI and request objects.
      *
-     * @return array{0: array<string, string>, 1: bool} the parameters and whether they were pushed
+     * @return array{0: array<string, string>, 1: bool, 2: bool} the parameters, whether they were pushed and signed
      */
     private function resolveRequest(string $authorizationUrl): array
     {
         $parameters = self::query($authorizationUrl);
-        if (!isset($parameters['request_uri'])) {
-            return [$parameters, false];
+        $requestUri = $parameters['request_uri'] ?? null;
+        if ($requestUri !== null && str_starts_with($requestUri, 'urn:ietf:params:oauth:request_uri:')) {
+            $request = $this->pushedRequests[$requestUri] ?? throw new LogicException('The request_uri is unknown or was already used.');
+            unset($this->pushedRequests[$requestUri]);
+            if ($request['client_id'] !== ($parameters['client_id'] ?? null) || $request['expires'] <= $this->clock->now()->getTimestamp()) {
+                throw new LogicException('The request_uri belongs to another client or has expired.');
+            }
+
+            return [$request['parameters'], true, $request['signed']];
         }
 
-        $request = $this->pushedRequests[$parameters['request_uri']] ?? throw new LogicException('The request_uri is unknown or was already used.');
-        unset($this->pushedRequests[$parameters['request_uri']]);
-        if ($request['client_id'] !== ($parameters['client_id'] ?? null) || $request['expires'] <= $this->clock->now()->getTimestamp()) {
-            throw new LogicException('The request_uri belongs to another client or has expired.');
+        if ($requestUri !== null) {
+            $fetcher = $this->requestObjectFetcher ?? throw new LogicException('No request object fetcher is configured.');
+            $parameters['request'] = $fetcher($requestUri) ?? throw new LogicException('The request object could not be fetched.');
+        }
+        if (isset($parameters['request'])) {
+            [$resolved, $signed] = $this->requestObjectParameters($parameters['request'], $parameters['client_id'] ?? '');
+
+            return [$resolved, false, $signed];
         }
 
-        return [$request['parameters'], true];
+        return [$parameters, false, false];
+    }
+
+    /**
+     * Validates a request object (RFC 9101, section 6) and returns its parameters, which replace all others.
+     *
+     * @return array{array<string, string>, bool} the parameters and whether the object was signed
+     */
+    private function requestObjectParameters(string $requestObject, string $clientId): array
+    {
+        $client = $this->clients[$clientId] ?? throw new LogicException('Unknown client.');
+        [$encodedHeader, $encodedPayload] = explode('.', $requestObject) + ['', ''];
+        $decoded = json_decode(Base64Url::decode($encodedHeader), true);
+        if (!\is_array($decoded)) {
+            throw new LogicException('The request object is malformed.');
+        }
+        $header = [];
+        foreach ($decoded as $name => $value) {
+            $header[(string) $name] = $value;
+        }
+
+        $signed = ($header['alg'] ?? null) !== 'none';
+        if ($signed) {
+            $algorithm = SignatureAlgorithm::fromHeader($header);
+            $keys = $algorithm->isSymmetric()
+                ? ($client['secret'] === null ? null : new JwkSet(Jwk::fromArray(['kty' => 'oct', 'k' => Base64Url::encode($client['secret'])])))
+                : $client['keys'];
+            $claims = new WebTokenJwsVerifier()->verify($requestObject, $keys ?? throw new LogicException('The client has no keys for the request object.'), [$algorithm])->claims();
+        } else {
+            $claims = json_decode(Base64Url::decode($encodedPayload), true);
+            $claims = \is_array($claims) ? $claims : throw new LogicException('The request object is malformed.');
+        }
+        /** @var array<string, mixed> $claims */
+        $this->requestObjects[] = ['header' => $header, 'claims' => $claims];
+
+        if (($claims['iss'] ?? null) !== $clientId || ($claims['aud'] ?? null) !== $this->issuer || ($claims['client_id'] ?? null) !== $clientId
+            || !\is_int($claims['exp'] ?? null) || $claims['exp'] <= $this->clock->now()->getTimestamp()) {
+            throw new LogicException('The request object has an invalid iss, aud, client_id or exp.');
+        }
+        unset($claims['iss'], $claims['aud'], $claims['exp'], $claims['iat'], $claims['nbf'], $claims['jti']);
+        foreach ($claims as $name => $value) {
+            if (\is_array($value) || \is_int($value)) {
+                $claims[$name] = \is_int($value) ? (string) $value : json_encode($value, \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES);
+            }
+        }
+
+        return [self::strings($claims), $signed];
     }
 
     public function sendRequest(RequestInterface $request): ResponseInterface
@@ -295,12 +391,21 @@ final class FakeOpenIdProvider implements ClientInterface
         unset($parameters['client_secret'], $parameters['client_assertion'], $parameters['client_assertion_type']);
         $parameters['client_id'] = $clientId;
 
+        $signed = false;
+        if (isset($parameters['request'])) {
+            try {
+                [$parameters, $signed] = $this->requestObjectParameters($parameters['request'], $clientId);
+            } catch (LogicException|JoseException) {
+                return self::error(400, 'invalid_request_object');
+            }
+        }
+
         if (isset($parameters['request_uri']) || ($parameters['response_type'] ?? null) !== 'code' || !\in_array($parameters['redirect_uri'] ?? '', $this->clients[$clientId]['redirect_uris'] ?? [], true)) {
             return self::error(400, 'invalid_request');
         }
 
         $requestUri = 'urn:ietf:params:oauth:request_uri:' . $this->id('par');
-        $this->pushedRequests[$requestUri] = ['client_id' => $clientId, 'parameters' => $parameters, 'expires' => $this->clock->now()->getTimestamp() + 60];
+        $this->pushedRequests[$requestUri] = ['client_id' => $clientId, 'parameters' => $parameters, 'expires' => $this->clock->now()->getTimestamp() + 60, 'signed' => $signed];
 
         return RoutingHttpClient::response(201, ['request_uri' => $requestUri, 'expires_in' => 60], ['Cache-Control' => 'no-store']);
     }
