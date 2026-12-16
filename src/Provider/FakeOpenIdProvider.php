@@ -47,13 +47,13 @@ final class FakeOpenIdProvider implements ClientInterface
     /** @var array<string, array<string, mixed>> */
     private array $users = [];
 
-    /** @var array<string, array{client_id: string, redirect_uri: string, code_challenge: string, nonce: string|null, scope: string, sub: string, auth_time: int, expires: int, authorization_details: string|null}> */
+    /** @var array<string, array{client_id: string, redirect_uri: string, code_challenge: string, nonce: string|null, scope: string, sub: string, auth_time: int, expires: int, authorization_details: string|null, dpop_jkt: string|null}> */
     private array $codes = [];
 
-    /** @var array<string, array{client_id: string, sub: string, scope: string, exp: int}> */
+    /** @var array<string, array{client_id: string, sub: string, scope: string, exp: int, jkt?: string|null}> */
     private array $accessTokens = [];
 
-    /** @var array<string, array{client_id: string, sub: string, scope: string, auth_time: int}> */
+    /** @var array<string, array{client_id: string, sub: string, scope: string, auth_time: int, jkt?: string|null}> */
     private array $refreshTokens = [];
 
     /** @var array<string, true> */
@@ -79,6 +79,18 @@ final class FakeOpenIdProvider implements ClientInterface
     private bool $requirePushedAuthorizationRequests = false;
 
     private bool $requireSignedRequestObjects = false;
+
+    /** The nonce DPoP proofs must carry, if any (RFC 9449, section 8). */
+    private ?string $dpopNonce = null;
+
+    /** Thumbprint of the DPoP key of the token request being processed. */
+    private ?string $requestJkt = null;
+
+    /** @var array<string, true> */
+    private array $usedProofIds = [];
+
+    /** @var list<array<string, mixed>> claims of the DPoP proofs received */
+    public array $dpopProofs = [];
 
     /** @var (Closure(string): ?string)|null fetches request objects passed by reference */
     private ?Closure $requestObjectFetcher = null;
@@ -151,6 +163,16 @@ final class FakeOpenIdProvider implements ClientInterface
     }
 
     /**
+     * Requires DPoP proofs to carry this nonce; requests without it get "use_dpop_nonce" (RFC 9449, sections 8 and 9).
+     */
+    public function requireDpopNonce(?string $nonce): self
+    {
+        $this->dpopNonce = $nonce;
+
+        return $this;
+    }
+
+    /**
      * How the provider fetches request objects passed by reference ("request_uri" that is no PAR URN), e.g. from a
      * {@see \Sritterkh\OAuth\Jar\CacheRequestObjectPublisher}.
      *
@@ -198,6 +220,7 @@ final class FakeOpenIdProvider implements ClientInterface
             'request_uri_parameter_supported' => true,
             'require_signed_request_object' => $this->requireSignedRequestObjects,
             'request_object_signing_alg_values_supported' => ['ES256', 'PS256', 'RS256', 'EdDSA', 'HS256'],
+            'dpop_signing_alg_values_supported' => ['ES256', 'PS256', 'EdDSA', 'RS256'],
             'introspection_endpoint' => $this->issuer . '/introspect',
             'device_authorization_endpoint' => $this->issuer . '/device',
             'end_session_endpoint' => $this->issuer . '/logout',
@@ -266,6 +289,7 @@ final class FakeOpenIdProvider implements ClientInterface
             'auth_time' => $this->clock->now()->getTimestamp(),
             'expires' => $this->clock->now()->getTimestamp() + 60,
             'authorization_details' => $parameters['authorization_details'] ?? null,
+            'dpop_jkt' => $parameters['dpop_jkt'] ?? null,
         ];
 
         return $this->callback($redirectUri, ['code' => $code, 'state' => $parameters['state'] ?? '', 'iss' => $this->issuer, 'session_state' => hash('sha256', $clientId . 'sid-' . $subject) . '.salt']);
@@ -418,6 +442,18 @@ final class FakeOpenIdProvider implements ClientInterface
             return self::error(401, 'invalid_client');
         }
 
+        $this->requestJkt = null;
+        if ($request->hasHeader('DPoP')) {
+            $jkt = $this->verifyDpopProof($request->getHeaderLine('DPoP'), 'POST', $this->issuer . '/token', null);
+            if ($jkt === 'use_dpop_nonce') {
+                return RoutingHttpClient::response(400, ['error' => 'use_dpop_nonce', 'error_description' => 'Authorization server requires nonce in DPoP proof'], ['DPoP-Nonce' => (string) $this->dpopNonce, 'Cache-Control' => 'no-store']);
+            }
+            if ($jkt === null) {
+                return self::error(400, 'invalid_dpop_proof');
+            }
+            $this->requestJkt = $jkt;
+        }
+
         return match ($parameters['grant_type'] ?? null) {
             'authorization_code' => $this->redeemCode($clientId, $parameters),
             'refresh_token' => $this->refresh($clientId, $parameters),
@@ -443,6 +479,7 @@ final class FakeOpenIdProvider implements ClientInterface
             || $code['redirect_uri'] !== ($parameters['redirect_uri'] ?? null)
             || $code['expires'] <= $this->clock->now()->getTimestamp()
             || Base64Url::encode(hash('sha256', $parameters['code_verifier'] ?? '', true)) !== $code['code_challenge']
+            || ($code['dpop_jkt'] !== null && $code['dpop_jkt'] !== $this->requestJkt)
         ) {
             return self::error(400, 'invalid_grant');
         }
@@ -456,7 +493,7 @@ final class FakeOpenIdProvider implements ClientInterface
     private function refresh(string $clientId, array $parameters): ResponseInterface
     {
         $grant = $this->refreshTokens[$parameters['refresh_token'] ?? ''] ?? null;
-        if ($grant === null || $grant['client_id'] !== $clientId) {
+        if ($grant === null || $grant['client_id'] !== $clientId || ($grant['jkt'] ?? null) !== $this->requestJkt) {
             return self::error(400, 'invalid_grant');
         }
         unset($this->refreshTokens[$parameters['refresh_token'] ?? '']);
@@ -471,8 +508,8 @@ final class FakeOpenIdProvider implements ClientInterface
         $scopes = explode(' ', $scope);
         $now = $this->clock->now()->getTimestamp();
 
-        $this->accessTokens[$accessToken] = ['client_id' => $clientId, 'sub' => $subject, 'scope' => $scope, 'exp' => $now + 300];
-        $this->refreshTokens[$refreshToken] = ['client_id' => $clientId, 'sub' => $subject, 'scope' => $scope, 'auth_time' => $authTime];
+        $this->accessTokens[$accessToken] = ['client_id' => $clientId, 'sub' => $subject, 'scope' => $scope, 'exp' => $now + 300, 'jkt' => $this->requestJkt];
+        $this->refreshTokens[$refreshToken] = ['client_id' => $clientId, 'sub' => $subject, 'scope' => $scope, 'auth_time' => $authTime, 'jkt' => $this->requestJkt];
 
         $claims = array_filter([
             'iss' => $this->issuer,
@@ -492,7 +529,7 @@ final class FakeOpenIdProvider implements ClientInterface
 
         return RoutingHttpClient::response(200, array_filter([
             'access_token' => $accessToken,
-            'token_type' => 'Bearer',
+            'token_type' => $this->requestJkt === null ? 'Bearer' : 'DPoP',
             'expires_in' => 300,
             'refresh_token' => $refreshToken,
             'scope' => $scope,
@@ -727,11 +764,11 @@ final class FakeOpenIdProvider implements ClientInterface
 
         $accessToken = $this->id('at');
         $scope = $parameters['scope'] ?? '';
-        $this->accessTokens[$accessToken] = ['client_id' => $clientId, 'sub' => $clientId, 'scope' => $scope, 'exp' => $this->clock->now()->getTimestamp() + 300];
+        $this->accessTokens[$accessToken] = ['client_id' => $clientId, 'sub' => $clientId, 'scope' => $scope, 'exp' => $this->clock->now()->getTimestamp() + 300, 'jkt' => $this->requestJkt];
 
         return RoutingHttpClient::response(200, array_filter([
             'access_token' => $accessToken,
-            'token_type' => 'Bearer',
+            'token_type' => $this->requestJkt === null ? 'Bearer' : 'DPoP',
             'expires_in' => 300,
             'scope' => $scope === '' ? null : $scope,
             'authorization_details' => isset($parameters['authorization_details']) ? json_decode($parameters['authorization_details'], true) : null,
@@ -821,9 +858,20 @@ final class FakeOpenIdProvider implements ClientInterface
 
     private function userInfo(RequestInterface $request): ResponseInterface
     {
-        $token = $this->accessTokens[substr($request->getHeaderLine('Authorization'), 7)] ?? null;
-        if (!str_starts_with($request->getHeaderLine('Authorization'), 'Bearer ') || $token === null || $token['exp'] <= $this->clock->now()->getTimestamp()) {
+        [$scheme, $value] = explode(' ', $request->getHeaderLine('Authorization'), 2) + ['', ''];
+        $token = $this->accessTokens[$value] ?? null;
+        if (!\in_array($scheme, ['Bearer', 'DPoP'], true) || $token === null || $token['exp'] <= $this->clock->now()->getTimestamp()) {
             return RoutingHttpClient::response(401, '', ['WWW-Authenticate' => 'Bearer error="invalid_token"']);
+        }
+        if (($token['jkt'] ?? null) !== null) {
+            // RFC 9449, section 7: the DPoP scheme and a proof with "ath", signed with the bound key.
+            $jkt = $scheme === 'DPoP' ? $this->verifyDpopProof($request->getHeaderLine('DPoP'), 'GET', $this->issuer . '/userinfo', $value) : null;
+            if ($jkt === 'use_dpop_nonce') {
+                return RoutingHttpClient::response(401, '', ['WWW-Authenticate' => 'DPoP error="use_dpop_nonce", error_description="Resource server requires nonce in DPoP proof"', 'DPoP-Nonce' => (string) $this->dpopNonce]);
+            }
+            if ($jkt !== $token['jkt']) {
+                return RoutingHttpClient::response(401, '', ['WWW-Authenticate' => 'DPoP error="invalid_token", algs="ES256 PS256 EdDSA RS256"']);
+            }
         }
 
         return RoutingHttpClient::response(200, $this->users[$token['sub']] ?? ['sub' => $token['sub']]);
@@ -910,6 +958,48 @@ final class FakeOpenIdProvider implements ClientInterface
         }
 
         return $valid;
+    }
+
+    /**
+     * Validates a DPoP proof (RFC 9449, section 4.3) and returns the thumbprint of its key, "use_dpop_nonce" if the
+     * nonce is missing or stale, or null if the proof is invalid.
+     */
+    private function verifyDpopProof(string $proof, string $method, string $uri, ?string $accessToken): ?string
+    {
+        try {
+            $header = CompactJws::fromString($proof)->header;
+            $jwk = $header['jwk'] ?? null;
+            if (($header['typ'] ?? null) !== 'dpop+jwt' || !\is_array($jwk)) {
+                return null;
+            }
+            /** @var array<string, mixed> $jwk */
+            $key = Jwk::fromArray($jwk);
+            $algorithm = SignatureAlgorithm::fromHeader($header);
+            if ($algorithm->isSymmetric() || $key->isPrivate()) {
+                return null;
+            }
+            $claims = new WebTokenJwsVerifier()->verify($proof, new JwkSet($key), [$algorithm])->claims();
+        } catch (JoseException) {
+            return null;
+        }
+        $this->dpopProofs[] = $claims;
+
+        $now = $this->clock->now()->getTimestamp();
+        $jti = $claims['jti'] ?? null;
+        $valid = ($claims['htm'] ?? null) === $method
+            && ($claims['htu'] ?? null) === $uri
+            && \is_int($claims['iat'] ?? null) && abs($claims['iat'] - $now) <= 60
+            && \is_string($jti) && !isset($this->usedProofIds[$jti])
+            && ($accessToken === null || ($claims['ath'] ?? null) === Base64Url::encode(hash('sha256', $accessToken, true)));
+        if (!$valid) {
+            return null;
+        }
+        if ($this->dpopNonce !== null && ($claims['nonce'] ?? null) !== $this->dpopNonce) {
+            return 'use_dpop_nonce';
+        }
+        $this->usedProofIds[$jti] = true;
+
+        return $key->thumbprint();
     }
 
     /**
