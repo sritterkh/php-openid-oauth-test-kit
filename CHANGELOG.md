@@ -8,6 +8,8 @@ All notable changes to `sritterkh/oauth-test-kit` are documented in this file. T
 
 ### Added
 
+- `FakeOpenIdProvider`: simulated mutual TLS (`withClientCertificate()`, `registerClientCertificate()`), mTLS endpoint
+  aliases, `tls_client_auth`, certificate-bound access tokens.
 - `FakeOpenIdProvider`: DPoP proofs at token and UserInfo endpoint, `dpop_jkt` code binding, DPoP-bound access and
   refresh tokens, `requireDpopNonce()`, received proofs in `$dpopProofs`.
 - `FakeOpenIdProvider`: request objects by value, by reference (`fetchRequestObjectsWith()`) and pushed, recorded in

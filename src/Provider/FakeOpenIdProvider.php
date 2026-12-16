@@ -35,6 +35,9 @@ use stdClass;
  */
 final class FakeOpenIdProvider implements ClientInterface
 {
+    /** Carries the presented client certificate from {@see withClientCertificate()} clients. */
+    public const CERTIFICATE_HEADER = 'X-Fake-Client-Certificate';
+
     public readonly TokenFactory $tokens;
     public readonly FrozenClock $clock;
 
@@ -50,7 +53,7 @@ final class FakeOpenIdProvider implements ClientInterface
     /** @var array<string, array{client_id: string, redirect_uri: string, code_challenge: string, nonce: string|null, scope: string, sub: string, auth_time: int, expires: int, authorization_details: string|null, dpop_jkt: string|null}> */
     private array $codes = [];
 
-    /** @var array<string, array{client_id: string, sub: string, scope: string, exp: int, jkt?: string|null}> */
+    /** @var array<string, array{client_id: string, sub: string, scope: string, exp: int, jkt?: string|null, x5t?: string|null}> */
     private array $accessTokens = [];
 
     /** @var array<string, array{client_id: string, sub: string, scope: string, auth_time: int, jkt?: string|null}> */
@@ -89,6 +92,12 @@ final class FakeOpenIdProvider implements ClientInterface
     /** @var array<string, true> */
     private array $usedProofIds = [];
 
+    /** @var array<string, string> certificate thumbprints (x5t#S256) of clients using mutual TLS */
+    private array $clientCertificates = [];
+
+    /** Thumbprint of the certificate presented with the current request (on an mTLS endpoint). */
+    private ?string $presentedCertificate = null;
+
     /** @var list<array<string, mixed>> claims of the DPoP proofs received */
     public array $dpopProofs = [];
 
@@ -120,6 +129,35 @@ final class FakeOpenIdProvider implements ClientInterface
         $this->clients[$clientId] = ['secret' => $secret, 'redirect_uris' => $redirectUris, 'keys' => $keys];
 
         return $this;
+    }
+
+    /**
+     * Registers the certificate of a client for "tls_client_auth" (RFC 8705, section 2).
+     *
+     * @param string $thumbprint the SHA-256 thumbprint of the certificate (x5t#S256)
+     */
+    public function registerClientCertificate(string $clientId, string $thumbprint): self
+    {
+        $this->clientCertificates[$clientId] = $thumbprint;
+
+        return $this;
+    }
+
+    /**
+     * An HTTP client that presents a client certificate to the provider, standing in for a mutual TLS connection.
+     */
+    public function withClientCertificate(string $thumbprint): ClientInterface
+    {
+        $provider = $this;
+
+        return new class ($provider, $thumbprint) implements ClientInterface {
+            public function __construct(private readonly FakeOpenIdProvider $provider, private readonly string $thumbprint) {}
+
+            public function sendRequest(RequestInterface $request): ResponseInterface
+            {
+                return $this->provider->sendRequest($request->withHeader(FakeOpenIdProvider::CERTIFICATE_HEADER, $this->thumbprint));
+            }
+        };
     }
 
     /**
@@ -221,6 +259,14 @@ final class FakeOpenIdProvider implements ClientInterface
             'require_signed_request_object' => $this->requireSignedRequestObjects,
             'request_object_signing_alg_values_supported' => ['ES256', 'PS256', 'RS256', 'EdDSA', 'HS256'],
             'dpop_signing_alg_values_supported' => ['ES256', 'PS256', 'EdDSA', 'RS256'],
+            'tls_client_certificate_bound_access_tokens' => true,
+            'mtls_endpoint_aliases' => [
+                'token_endpoint' => $this->issuer . '/mtls/token',
+                'pushed_authorization_request_endpoint' => $this->issuer . '/mtls/par',
+                'userinfo_endpoint' => $this->issuer . '/mtls/userinfo',
+                'revocation_endpoint' => $this->issuer . '/mtls/revoke',
+                'introspection_endpoint' => $this->issuer . '/mtls/introspect',
+            ],
             'introspection_endpoint' => $this->issuer . '/introspect',
             'device_authorization_endpoint' => $this->issuer . '/device',
             'end_session_endpoint' => $this->issuer . '/logout',
@@ -239,7 +285,7 @@ final class FakeOpenIdProvider implements ClientInterface
             ],
             'subject_types_supported' => ['public'],
             'id_token_signing_alg_values_supported' => ['ES256', 'PS256', 'RS256', 'EdDSA'],
-            'token_endpoint_auth_methods_supported' => ['client_secret_basic', 'client_secret_post', 'client_secret_jwt', 'private_key_jwt', 'none'],
+            'token_endpoint_auth_methods_supported' => ['client_secret_basic', 'client_secret_post', 'client_secret_jwt', 'private_key_jwt', 'tls_client_auth', 'none'],
             'token_endpoint_auth_signing_alg_values_supported' => ['ES256', 'PS256', 'RS256', 'EdDSA', 'HS256', 'HS512'],
             'code_challenge_methods_supported' => ['S256'],
             'authorization_response_iss_parameter_supported' => true,
@@ -388,6 +434,16 @@ final class FakeOpenIdProvider implements ClientInterface
         $this->requests[] = $request;
         $path = (string) $request->getUri()->withQuery('');
 
+        // Mutual TLS endpoints (RFC 8705, section 5) see the certificate; the regular ones do not.
+        $this->presentedCertificate = null;
+        if (str_starts_with($path, $this->issuer . '/mtls/')) {
+            $this->presentedCertificate = $request->getHeaderLine(self::CERTIFICATE_HEADER);
+            if ($this->presentedCertificate === '') {
+                return RoutingHttpClient::response(400, ['error' => 'invalid_request', 'error_description' => 'No client certificate was presented.']);
+            }
+            $path = $this->issuer . substr($path, \strlen($this->issuer . '/mtls'));
+        }
+
         return match (strtoupper($request->getMethod()) . ' ' . $path) {
             'GET ' . $this->issuer . '/.well-known/openid-configuration' => RoutingHttpClient::response(200, $this->metadata()),
             'GET ' . $this->issuer . '/jwks' => RoutingHttpClient::response(200, $this->tokens->publicKeys()->toArray()),
@@ -508,7 +564,7 @@ final class FakeOpenIdProvider implements ClientInterface
         $scopes = explode(' ', $scope);
         $now = $this->clock->now()->getTimestamp();
 
-        $this->accessTokens[$accessToken] = ['client_id' => $clientId, 'sub' => $subject, 'scope' => $scope, 'exp' => $now + 300, 'jkt' => $this->requestJkt];
+        $this->accessTokens[$accessToken] = ['client_id' => $clientId, 'sub' => $subject, 'scope' => $scope, 'exp' => $now + 300, 'jkt' => $this->requestJkt, 'x5t' => $this->presentedCertificate];
         $this->refreshTokens[$refreshToken] = ['client_id' => $clientId, 'sub' => $subject, 'scope' => $scope, 'auth_time' => $authTime, 'jkt' => $this->requestJkt];
 
         $claims = array_filter([
@@ -863,6 +919,10 @@ final class FakeOpenIdProvider implements ClientInterface
         if (!\in_array($scheme, ['Bearer', 'DPoP'], true) || $token === null || $token['exp'] <= $this->clock->now()->getTimestamp()) {
             return RoutingHttpClient::response(401, '', ['WWW-Authenticate' => 'Bearer error="invalid_token"']);
         }
+        if (($token['x5t'] ?? null) !== null && $token['x5t'] !== $this->presentedCertificate) {
+            // RFC 8705, section 3: certificate-bound tokens only together with the certificate.
+            return RoutingHttpClient::response(401, '', ['WWW-Authenticate' => 'Bearer error="invalid_token"']);
+        }
         if (($token['jkt'] ?? null) !== null) {
             // RFC 9449, section 7: the DPoP scheme and a proof with "ath", signed with the bound key.
             $jkt = $scheme === 'DPoP' ? $this->verifyDpopProof($request->getHeaderLine('DPoP'), 'GET', $this->issuer . '/userinfo', $value) : null;
@@ -924,6 +984,10 @@ final class FakeOpenIdProvider implements ClientInterface
         }
         if (isset($parameters['client_secret'])) {
             return $client['secret'] !== null && hash_equals($client['secret'], $parameters['client_secret']) ? $id : null;
+        }
+
+        if (isset($this->clientCertificates[$id])) {
+            return $this->presentedCertificate === $this->clientCertificates[$id] ? $id : null;
         }
 
         return $client['secret'] === null && $client['keys'] === null ? $id : null;
