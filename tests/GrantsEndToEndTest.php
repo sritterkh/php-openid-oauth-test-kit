@@ -27,7 +27,8 @@ use Sritterkh\OAuthTestKit\Provider\FakeOpenIdProvider;
 use Sritterkh\OAuthTestKit\TestEnvironment;
 
 /**
- * The grants of milestone M4 against the in-process provider, over the complete client stack.
+ * The grants beyond the authorization code (client credentials, device, token exchange, JWT bearer) against the
+ * in-process provider, over the complete client stack.
  */
 #[CoversClass(FakeOpenIdProvider::class)]
 final class GrantsEndToEndTest extends TestCase
