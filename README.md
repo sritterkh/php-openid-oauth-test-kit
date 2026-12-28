@@ -2,17 +2,17 @@
 
 **Test doubles for applications and framework integrations using sritterkh/oauth-client and sritterkh/openid-connect — including an in-process OpenID Provider.**
 
-[![CI](https://github.com/sritterkh/php-oauth-oidc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sritterkh/php-oauth-oidc/actions/workflows/ci.yml)
-[![PHPStan](https://img.shields.io/badge/PHPStan-level%20max-brightgreen.svg)](https://github.com/sritterkh/php-oauth-oidc/blob/main/phpstan.neon.dist)
+[![CI](https://github.com/sritterkh/php-openid/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sritterkh/php-openid/actions/workflows/ci.yml)
+[![PHPStan](https://img.shields.io/badge/PHPStan-level%20max-brightgreen.svg)](https://github.com/sritterkh/php-openid/blob/main/phpstan.neon.dist)
 [![Packagist Version](https://img.shields.io/packagist/v/sritterkh/oauth-test-kit.svg)](https://packagist.org/packages/sritterkh/oauth-test-kit)
 [![PHP](https://img.shields.io/packagist/dependency-v/sritterkh/oauth-test-kit/php.svg)](https://packagist.org/packages/sritterkh/oauth-test-kit)
 [![License](https://img.shields.io/packagist/l/sritterkh/oauth-test-kit.svg)](LICENSE)
 
-Part of [php-oauth-oidc](https://github.com/sritterkh/php-oauth-oidc). For tests only — never use it in production.
+Part of [php-openid](https://github.com/sritterkh/php-openid). For tests only — never use it in production.
 
 > [!NOTE]
-> This is a read-only split of the php-oauth-oidc monorepository. Please open issues and pull requests
-> [there](https://github.com/sritterkh/php-oauth-oidc).
+> This is a read-only split of the php-openid monorepository. Please open issues and pull requests
+> [there](https://github.com/sritterkh/php-openid).
 
 ## Installation
 
