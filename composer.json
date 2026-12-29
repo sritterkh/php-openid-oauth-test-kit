@@ -25,9 +25,9 @@
     "require": {
         "php": ">=8.4",
         "ext-json": "*",
-        "sritterkh/jose": "self.version",
-        "sritterkh/jose-web-token": "self.version",
-        "sritterkh/oauth-client": "self.version",
+        "sritterkh/jose": "^1.1",
+        "sritterkh/jose-web-token": "^1.1",
+        "sritterkh/oauth-client": "^1.1",
         "nyholm/psr7": "^1.8.2",
         "psr/clock": "^1.0",
         "psr/http-client": "^1.0",
@@ -50,5 +50,10 @@
     },
     "config": {
         "sort-packages": true
+    },
+    "extra": {
+        "branch-alias": {
+            "dev-main": "1.x-dev"
+        }
     }
 }
