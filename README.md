@@ -1,6 +1,7 @@
 # sritterkh/oauth-test-kit
 
-**Test doubles for applications and framework integrations using sritterkh/oauth-client and sritterkh/openid-connect — including an in-process OpenID Provider.**
+Test doubles and an in-process OpenID Provider for applications and framework integrations that use
+sritterkh/oauth-client and sritterkh/openid-connect.
 
 [![CI](https://github.com/sritterkh/php-openid/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sritterkh/php-openid/actions/workflows/ci.yml)
 [![PHPStan](https://img.shields.io/badge/PHPStan-level%20max-brightgreen.svg)](https://github.com/sritterkh/php-openid/blob/main/phpstan.neon.dist)
@@ -8,7 +9,7 @@
 [![PHP](https://img.shields.io/packagist/dependency-v/sritterkh/oauth-test-kit/php.svg)](https://packagist.org/packages/sritterkh/oauth-test-kit)
 [![License](https://img.shields.io/packagist/l/sritterkh/oauth-test-kit.svg)](LICENSE)
 
-Part of [php-openid](https://github.com/sritterkh/php-openid). For tests only — never use it in production.
+Part of [php-openid](https://github.com/sritterkh/php-openid). Meant for tests only; don't use it in production.
 
 > [!NOTE]
 > This is a read-only split of the php-openid monorepository. Please open issues and pull requests
@@ -49,7 +50,7 @@ $callbackUrl = $provider->authorize($redirect->url);     // or $provider->deny($
 
 | Class | Purpose |
 |---|---|
-| `TestEnvironment` | An `Environment` built from the doubles below; all remain accessible for assertions |
+| `TestEnvironment` | An `Environment` built from the doubles below, each of them reachable for assertions |
 | `Http\MockHttpClient` | Replays queued responses in order, records requests |
 | `Http\RoutingHttpClient` | Answers by method and URL, records requests |
 | `Cache\ArrayCache` | PSR-16 cache recording TTLs |
