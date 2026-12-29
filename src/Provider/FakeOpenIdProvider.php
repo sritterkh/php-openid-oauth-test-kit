@@ -112,6 +112,12 @@ final class FakeOpenIdProvider implements ClientInterface
 
     private SignatureAlgorithm $signingAlgorithm = SignatureAlgorithm::ES256;
     private ?string $acr = null;
+
+    /** @var array<string, array<string, mixed>>|null claims of JWT access tokens by subject; null: opaque access tokens */
+    private ?array $accessTokenClaims = null;
+
+    /** @var array<string, array<string, mixed>> claims only the UserInfo endpoint returns, by subject */
+    private array $userInfoClaims = [];
     private int $counter = 0;
 
     public function __construct(public readonly string $issuer = 'https://op.test', ?FrozenClock $clock = null)
@@ -166,6 +172,31 @@ final class FakeOpenIdProvider implements ClientInterface
     public function addUser(string $subject, array $claims = []): self
     {
         $this->users[$subject] = ['sub' => $subject] + $claims;
+
+        return $this;
+    }
+
+    /**
+     * Claims only the UserInfo endpoint returns, not the ID token.
+     *
+     * @param array<string, mixed> $claims
+     */
+    public function addUserInfoClaims(string $subject, array $claims): self
+    {
+        $this->userInfoClaims[$subject] = $claims + ($this->userInfoClaims[$subject] ?? []);
+
+        return $this;
+    }
+
+    /**
+     * Issues access tokens as JWTs (RFC 9068, "typ": "at+jwt") signed with the keys of the provider, with additional
+     * claims per subject, e.g. roles that only the access token carries.
+     *
+     * @param array<string, array<string, mixed>> $claimsBySubject
+     */
+    public function issueJwtAccessTokens(array $claimsBySubject = []): self
+    {
+        $this->accessTokenClaims = $claimsBySubject;
 
         return $this;
     }
@@ -559,10 +590,19 @@ final class FakeOpenIdProvider implements ClientInterface
 
     private function issueTokens(string $clientId, string $subject, string $scope, int $authTime, ?string $nonce, ?string $authorizationDetails = null): ResponseInterface
     {
-        $accessToken = $this->id('at');
-        $refreshToken = $this->id('rt');
         $scopes = explode(' ', $scope);
         $now = $this->clock->now()->getTimestamp();
+        $accessToken = $this->accessTokenClaims === null ? $this->id('at') : $this->tokens->sign([
+            'iss' => $this->issuer,
+            'sub' => $subject,
+            'aud' => $this->issuer . '/api',
+            'client_id' => $clientId,
+            'scope' => $scope,
+            'exp' => $now + 300,
+            'iat' => $now,
+            'jti' => $this->id('at'),
+        ] + ($this->accessTokenClaims[$subject] ?? []), $this->signingAlgorithm, ['typ' => 'at+jwt']);
+        $refreshToken = $this->id('rt');
 
         $this->accessTokens[$accessToken] = ['client_id' => $clientId, 'sub' => $subject, 'scope' => $scope, 'exp' => $now + 300, 'jkt' => $this->requestJkt, 'x5t' => $this->presentedCertificate];
         $this->refreshTokens[$refreshToken] = ['client_id' => $clientId, 'sub' => $subject, 'scope' => $scope, 'auth_time' => $authTime, 'jkt' => $this->requestJkt];
@@ -934,7 +974,7 @@ final class FakeOpenIdProvider implements ClientInterface
             }
         }
 
-        return RoutingHttpClient::response(200, $this->users[$token['sub']] ?? ['sub' => $token['sub']]);
+        return RoutingHttpClient::response(200, ($this->users[$token['sub']] ?? ['sub' => $token['sub']]) + ($this->userInfoClaims[$token['sub']] ?? []));
     }
 
     private function revoke(RequestInterface $request): ResponseInterface
